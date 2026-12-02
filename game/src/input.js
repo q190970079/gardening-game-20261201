@@ -1,46 +1,145 @@
-// Bloomkeeper input: WASD/arrows to walk, SPACE/E to work a bed, 1-3 to
-// pick a seed, B to buy, P pause, R restart — plus mouse clicks that walk
-// the keeper to a bed or pest, select seeds and press the buy buttons.
+// Bloomkeeper v2 — keyboard and mouse input.
+// One clear job: turn keys and clicks into keeper actions on the world.
 
-import { CROPS, VIEW } from './config.js';
+import {
+  BED_COUNT, START_BUTTON, RESTART_BUTTON, seedCardRect, seedBuyRect,
+  pointInRect, bedCentre, BED_W, BED_H,
+} from './config.js';
+import {
+  walkToBed, walkToPoint, walkToPest, interactBed, nearestBedInReach,
+  buySeed, setMessage,
+} from './world.js';
 
-export class Input {
-  constructor(canvas, hooks) {
-    this.keys = new Set();
-    this.hooks = hooks;
-    window.addEventListener('keydown', (e) => {
-      const key = e.key.toLowerCase();
-      if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) e.preventDefault();
-      if (e.repeat) return;
-      this.keys.add(key);
-      this.hooks.onKey(key);
-    });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.key.toLowerCase()));
-    canvas.addEventListener('pointerdown', (e) => {
-      const rect = canvas.getBoundingClientRect();
-      const x = ((e.clientX - rect.left) / rect.width) * VIEW.width;
-      const y = ((e.clientY - rect.top) / rect.height) * VIEW.height;
-      this.hooks.onClick(x, y);
-    });
-  }
+const MOVE_KEYS = {
+  KeyW: [0, -1], ArrowUp: [0, -1],
+  KeyS: [0, 1], ArrowDown: [0, 1],
+  KeyA: [-1, 0], ArrowLeft: [-1, 0],
+  KeyD: [1, 0], ArrowRight: [1, 0],
+};
 
-  moveVector() {
-    let x = 0; let y = 0;
-    if (this.keys.has('a') || this.keys.has('arrowleft')) x -= 1;
-    if (this.keys.has('d') || this.keys.has('arrowright')) x += 1;
-    if (this.keys.has('w') || this.keys.has('arrowup')) y -= 1;
-    if (this.keys.has('s') || this.keys.has('arrowdown')) y += 1;
+export function createInput(canvas, game) {
+  const pressed = new Set();
+
+  function moveVector() {
+    let x = 0;
+    let y = 0;
+    for (const code of pressed) {
+      const v = MOVE_KEYS[code];
+      if (v) { x += v[0]; y += v[1]; }
+    }
     return { x, y };
   }
-}
 
-// Which inventory control a click at (x, y) hits: a seed row, its buy
-// button, or nothing. Coordinates mirror render.js drawInventory.
-export function inventoryHit(x, y) {
-  for (let i = 0; i < CROPS.length; i += 1) {
-    const rowY = 168 + i * 62;
-    if (x >= 196 && x <= 254 && y >= rowY + 30 && y <= rowY + 49) return { kind: 'buy', crop: i };
-    if (x >= 24 && x <= 266 && y >= rowY && y <= rowY + 54) return { kind: 'select', crop: i };
+  function canvasPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+    };
   }
-  return null;
+
+  function bedAtPoint(x, y) {
+    for (let i = 0; i < BED_COUNT; i += 1) {
+      const c = bedCentre(i);
+      if (Math.abs(x - c.x) <= BED_W / 2 && Math.abs(y - c.y) <= BED_H / 2) return i;
+    }
+    return -1;
+  }
+
+  function pestAtPoint(x, y) {
+    let best = null;
+    let bestDist = 34;
+    for (const pest of game.world.pests) {
+      if (pest.fleeing) continue;
+      const d = Math.hypot(x - pest.x, y - pest.y);
+      if (d < bestDist) { bestDist = d; best = pest; }
+    }
+    return best;
+  }
+
+  function onPlayClick(x, y) {
+    const world = game.world;
+    for (let i = 0; i < 3; i += 1) {
+      if (pointInRect(x, y, seedBuyRect(i))) {
+        world.selected = i;
+        buySeed(world);
+        return;
+      }
+      if (pointInRect(x, y, seedCardRect(i))) {
+        world.selected = i;
+        game.sound.play('click');
+        setMessage(world, `${['Radish', 'Carrot', 'Pumpkin'][i]} seed selected.`);
+        return;
+      }
+    }
+    const pest = pestAtPoint(x, y);
+    if (pest) {
+      walkToPest(world, pest);
+      return;
+    }
+    const bed = bedAtPoint(x, y);
+    if (bed >= 0) {
+      walkToBed(world, bed);
+      return;
+    }
+    if (x > 288) walkToPoint(world, x, y);
+  }
+
+  function onPointerDown(event) {
+    game.sound.unlock();
+    const { x, y } = canvasPoint(event);
+    if (game.screen === 'title') {
+      game.startRun();
+      return;
+    }
+    if (game.screen === 'over') {
+      if (pointInRect(x, y, RESTART_BUTTON)) game.restartRun();
+      return;
+    }
+    if (!game.paused) onPlayClick(x, y);
+  }
+
+  function onKeyDown(event) {
+    game.sound.unlock();
+    if (MOVE_KEYS[event.code] || event.code === 'Space') event.preventDefault();
+    if (event.repeat) return;
+    pressed.add(event.code);
+    if (game.screen === 'title') {
+      if (event.code === 'Space' || event.code === 'Enter') game.startRun();
+      return;
+    }
+    if (game.screen === 'over') {
+      if (event.code === 'KeyR' || event.code === 'Space' || event.code === 'Enter') game.restartRun();
+      return;
+    }
+    const world = game.world;
+    if (event.code === 'KeyP') {
+      game.togglePause();
+      return;
+    }
+    if (game.paused) return;
+    if (event.code === 'Space') {
+      const bed = nearestBedInReach(world);
+      if (bed >= 0) interactBed(world, bed);
+      else setMessage(world, 'Walk closer to a bed, then press SPACE to tend it.');
+    } else if (event.code === 'Digit1') {
+      world.selected = 0;
+    } else if (event.code === 'Digit2') {
+      world.selected = 1;
+    } else if (event.code === 'Digit3') {
+      world.selected = 2;
+    } else if (event.code === 'KeyB') {
+      buySeed(world);
+    }
+  }
+
+  function onKeyUp(event) {
+    pressed.delete(event.code);
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+
+  return { moveVector };
 }

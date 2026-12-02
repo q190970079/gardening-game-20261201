@@ -1,87 +1,103 @@
-// Bloomkeeper tuning: crops, seasons, layout and difficulty. Every number
-// the game balances on lives here so world.js and render.js agree.
+// Bloomkeeper v2 — shared layout, crop balance and palette.
+// One clear job: every number the world, input and renderer agree on.
 
-export const VIEW = { width: 1280, height: 720 };
-export const STEP = 1 / 60;
-export const DAY_SECONDS = 50;
-export const START_LIVES = 3;
+export const VIEW_W = 1280;
+export const VIEW_H = 720;
+
+export const BED_COLS = 5;
+export const BED_ROWS = 3;
+export const BED_COUNT = BED_COLS * BED_ROWS;
+export const BED_W = 186;
+export const BED_H = 156;
+
+// Bed centres on the 1280x720 stage: five columns, three rows.
+export function bedCentre(index) {
+  return {
+    x: 388 + (index % BED_COLS) * 194,
+    y: 200 + Math.floor(index / BED_COLS) * 168,
+  };
+}
+
+// Where the keeper stands to tend a bed: at its front edge, can in reach.
+export function bedStandPoint(index) {
+  const c = bedCentre(index);
+  return { x: c.x, y: c.y + 48 };
+}
+
+export const CROP_TYPES = [
+  { id: 'radish', name: 'Radish', growSeconds: 16, points: 10, coins: 5, seedCost: 2, ripeSeconds: 14 },
+  { id: 'carrot', name: 'Carrot', growSeconds: 26, points: 22, coins: 9, seedCost: 4, ripeSeconds: 16 },
+  { id: 'pumpkin', name: 'Pumpkin', growSeconds: 42, points: 48, coins: 18, seedCost: 8, ripeSeconds: 20 },
+];
+
+export const SEASONS = ['Spring', 'Summer', 'Autumn', 'Winter'];
+export const WEEKDAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+
+// Three days make a season; the week strip shows the current seven days.
+export function seasonOfDay(day) {
+  return SEASONS[Math.floor((day - 1) / 3) % 4];
+}
+export function weekStartOfDay(day) {
+  return day - ((day - 1) % 7);
+}
+
 export const START_COINS = 24;
+export const START_SEEDS = [6, 4, 2];
+export const START_LIVES = 3;
+export const DAY_SECONDS = 45;
+export const DAY_BONUS = 20;
+export const SHOO_POINTS = 5;
+export const SHOO_COINS = 3;
+export const KEEPER_SPEED = 235;
+export const INTERACT_RADIUS = 124;
 
-// One entry per crop. growSeconds is the time from seed to ripe at a good
-// watering level; ripeSeconds is how long a ripe crop waits before it wilts.
-export const CROPS = [
-  {
-    id: 'radish', name: 'Radish', key: '1',
-    growSeconds: 12, ripeSeconds: 16, drySeconds: 26,
-    score: 10, coins: 5, seedCost: 2, startSeeds: 6,
-    body: '#e5484d', leaf: '#3e9b4f', accent: '#ffb3b8',
-  },
-  {
-    id: 'carrot', name: 'Carrot', key: '2',
-    growSeconds: 20, ripeSeconds: 20, drySeconds: 32,
-    score: 22, coins: 8, seedCost: 4, startSeeds: 4,
-    body: '#f08a24', leaf: '#2f8f3e', accent: '#ffc98a',
-  },
-  {
-    id: 'pumpkin', name: 'Pumpkin', key: '3',
-    growSeconds: 32, ripeSeconds: 26, drySeconds: 40,
-    score: 48, coins: 16, seedCost: 8, startSeeds: 2,
-    body: '#e8710a', leaf: '#357a38', accent: '#ffb35c',
-  },
-];
+export const PALETTE = {
+  hudGreen: '#1d4a2c',
+  hudGreenDark: '#14361f',
+  panelCream: '#fdf6e3',
+  panelEdge: '#8a6b3f',
+  soilDry: '#bb8a52',
+  soilWet: '#5a3719',
+  soilFurrow: '#7d5230',
+  woodLight: '#b07f45',
+  woodDark: '#7c5527',
+  grass: '#5da244',
+  grassDark: '#4c8a38',
+  leaf: '#3e9e4f',
+  leafDark: '#2c7a3c',
+  radish: '#ef5d7a',
+  carrot: '#f08a24',
+  pumpkin: '#e8761e',
+  gold: '#f5b921',
+  heart: '#ef4b5b',
+  ink: '#2e2418',
+};
 
-export const SEASONS = [
-  { name: 'Spring', growth: 1.0, pestSpeed: 1.0, sky: ['#bfe8ff', '#eafbe7'], grass: '#7ec850' },
-  { name: 'Summer', growth: 1.12, pestSpeed: 1.15, sky: ['#8fd8ff', '#fff3c4'], grass: '#69bd45' },
-  { name: 'Autumn', growth: 0.95, pestSpeed: 1.05, sky: ['#ffd9a0', '#ffeeda'], grass: '#a8b04c' },
-  { name: 'Winter', growth: 0.78, pestSpeed: 0.9, sky: ['#cfe4f7', '#f4faff'], grass: '#9fc4a8' },
-];
-export const DAYS_PER_SEASON = 3;
-export const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
-// Garden beds: 5 columns by 3 rows on the right of the inventory panel.
-export const GRID = { cols: 5, rows: 3, x: 296, y: 122, w: 184, h: 156, gapX: 10, gapY: 12 };
-export const KEEPER_SPEED = 265;
-export const INTERACT_RANGE = 118;
-export const SHOO_RANGE = 84;
-export const PEST_EAT_SECONDS = 2.4;
-
-// Difficulty for a given day: pests arrive faster, walk faster and crowd in.
-export function dayTuning(day) {
-  return {
-    spawnEvery: Math.max(3.2, 9.5 - day * 0.75),
-    pestSpeed: 58 + day * 7,
-    maxPests: Math.min(9, 2 + day),
-    dayBonus: 25,
-  };
+// Deterministic speckle positions inside a bed, so soil texture never drifts.
+export function soilSpeckles(seed) {
+  const out = [];
+  let s = (seed * 2654435761) >>> 0;
+  for (let i = 0; i < 26; i += 1) {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    const rx = (s >>> 8) / 16777216;
+    s = (s * 1664525 + 1013904223) >>> 0;
+    const ry = (s >>> 8) / 16777216;
+    out.push({ x: rx, y: ry, r: 1.4 + (i % 3) * 0.7 });
+  }
+  return out;
 }
 
-export function seasonOf(day) {
-  return SEASONS[Math.floor((day - 1) / DAYS_PER_SEASON) % SEASONS.length];
-}
+// Clickable regions shared by the renderer and the input handler.
+export const START_BUTTON = { x: 440, y: 508, w: 400, h: 62 };
+export const RESTART_BUTTON = { x: 440, y: 508, w: 400, h: 62 };
 
-export function plotRect(index) {
-  const col = index % GRID.cols;
-  const row = Math.floor(index / GRID.cols);
-  return {
-    x: GRID.x + col * (GRID.w + GRID.gapX),
-    y: GRID.y + row * (GRID.h + GRID.gapY),
-    w: GRID.w, h: GRID.h, col, row,
-  };
+export function seedCardRect(index) {
+  return { x: 18, y: 148 + index * 84, w: 252, h: 76 };
 }
-
-export function plotCentre(index) {
-  const r = plotRect(index);
-  return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+export function seedBuyRect(index) {
+  const card = seedCardRect(index);
+  return { x: card.x + 176, y: card.y + 40, w: 66, h: 26 };
 }
-
-// Deterministic random source so screenshot scenes and tests repeat exactly.
-export function makeRng(seed) {
-  let a = (seed >>> 0) || 1;
-  return function rng() {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+export function pointInRect(x, y, rect) {
+  return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
 }

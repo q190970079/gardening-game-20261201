@@ -1,332 +1,450 @@
-// Bloomkeeper world: the whole simulation. Planting, watering, growth,
-// pests, days and lives advance here; render.js only draws this state.
+// Bloomkeeper v2 — the garden simulation: beds, crops, pests, days, lives.
+// One clear job: own every rule of the game; rendering and input only read it.
 
 import {
-  CROPS, DAY_SECONDS, GRID, INTERACT_RANGE, KEEPER_SPEED, PEST_EAT_SECONDS,
-  SHOO_RANGE, START_COINS, START_LIVES, VIEW, dayTuning, makeRng, plotCentre, seasonOf,
+  BED_COUNT, CROP_TYPES, START_COINS, START_SEEDS, START_LIVES,
+  DAY_SECONDS, DAY_BONUS, SHOO_POINTS, SHOO_COINS, KEEPER_SPEED,
+  INTERACT_RADIUS, bedCentre, bedStandPoint, seasonOfDay,
 } from './config.js';
 
-export const PLOT_EMPTY = 'empty';
-export const PLOT_GROWING = 'growing';
-export const PLOT_RIPE = 'ripe';
-export const PLOT_WILTED = 'wilted';
-
-export function growthStage(plot) {
-  if (plot.state !== PLOT_GROWING) return plot.state;
-  if (plot.growth < 0.3) return 'seed';
-  if (plot.growth < 0.62) return 'sprout';
-  return 'growing';
+// Small seeded generator so staged scenes and test runs repeat exactly.
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-export class World {
-  constructor(seed = 1) {
-    this.rng = makeRng(seed);
-    this.reset();
+export function createWorld(seed = 7) {
+  return {
+    rng: mulberry32(seed),
+    time: 0,
+    plots: Array.from({ length: BED_COUNT }, () => ({
+      state: 'empty', crop: -1, growth: 0, water: 0, ripeAge: 0, eat: 0,
+    })),
+    keeper: {
+      x: 776, y: 486, tx: null, ty: null, face: 1, walkPhase: 0,
+      watering: 0, pendingBed: -1, pendingPest: null, moving: false,
+    },
+    pests: [],
+    popups: [],
+    droplets: [],
+    events: [],
+    seeds: [...START_SEEDS],
+    coins: START_COINS,
+    score: 0,
+    lives: START_LIVES,
+    day: 1,
+    dayTime: 0,
+    selected: 0,
+    harvested: [0, 0, 0],
+    pestTimer: 6,
+    over: false,
+    message: 'Plant a seed: walk to a bed and press SPACE.',
+  };
+}
+
+// The visible stage of a plot, from its state and growth.
+export function stageOf(plot) {
+  if (plot.state === 'empty') return 'empty';
+  if (plot.state === 'wilted') return 'wilted';
+  if (plot.state === 'ripe') return 'ripe';
+  if (plot.growth < 0.22) return 'seed';
+  if (plot.growth < 0.62) return 'sprout';
+  return 'bud';
+}
+
+export function setMessage(world, text) {
+  world.message = text;
+}
+
+export function addPopup(world, x, y, text, color = '#f5b921') {
+  world.popups.push({ x, y, text, color, life: 1.6, maxLife: 1.6 });
+}
+
+export function plantSeed(world, index) {
+  const plot = world.plots[index];
+  if (!plot || plot.state !== 'empty') return false;
+  if (world.seeds[world.selected] <= 0) {
+    setMessage(world, `No ${CROP_TYPES[world.selected].name} seeds left — press B to buy more.`);
+    return false;
   }
+  world.seeds[world.selected] -= 1;
+  plot.state = 'growing';
+  plot.crop = world.selected;
+  plot.growth = 0.03;
+  plot.water = 0.5;
+  plot.ripeAge = 0;
+  plot.eat = 0;
+  world.events.push('plant');
+  setMessage(world, `${CROP_TYPES[plot.crop].name} planted. Water it to help it grow.`);
+  return true;
+}
 
-  reset() {
-    this.time = 0;
-    this.score = 0;
-    this.coins = START_COINS;
-    this.lives = START_LIVES;
-    this.day = 1;
-    this.dayTime = 0;
-    this.over = false;
-    this.selected = 0;
-    this.seeds = CROPS.map((c) => c.startSeeds);
-    this.harvested = CROPS.map(() => 0);
-    this.plots = Array.from({ length: GRID.cols * GRID.rows }, (_, i) => ({
-      index: i, state: PLOT_EMPTY, crop: -1, growth: 0, water: 0, ripeLeft: 0, eatLeft: 0, wobble: this.rng() * 6.28,
-    }));
-    this.keeper = { x: 640, y: 640, face: 1, walkTo: null, pendingPlot: -1, pendingPest: null, watering: 0, shooCooldown: 0 };
-    this.pests = [];
-    this.spawnTimer = 6;
-    this.particles = [];
-    this.floaters = [];
-    this.message = 'Plant a seed: walk to a bed and press SPACE.';
-    this.messageTime = 6;
-    this.events = [];
+// A burst of droplets from the can's spout toward the bed's three plants.
+export function spawnWaterDroplets(world, index) {
+  const c = bedCentre(index);
+  const k = world.keeper;
+  const spoutX = k.x + k.face * 30;
+  const spoutY = k.y - 20;
+  for (let i = 0; i < 24; i += 1) {
+    const plantX = c.x - 52 + (i % 3) * 52;
+    const spread = (world.rng() - 0.5) * 26;
+    world.droplets.push({
+      x: spoutX, y: spoutY,
+      vx: (plantX + spread - spoutX) * 2.4,
+      vy: -46 - world.rng() * 30,
+      life: 0.55 + world.rng() * 0.25,
+    });
   }
+}
 
-  emit(type, data = {}) { this.events.push({ type, ...data }); }
+export function waterBed(world, index) {
+  const plot = world.plots[index];
+  if (!plot || plot.state !== 'growing') return false;
+  plot.water = 1;
+  world.keeper.watering = 0.9;
+  spawnWaterDroplets(world, index);
+  world.events.push('water');
+  setMessage(world, `${CROP_TYPES[plot.crop].name} watered. Wet soil grows crops faster.`);
+  return true;
+}
 
-  say(text, seconds = 3.5) { this.message = text; this.messageTime = seconds; }
+export function harvestBed(world, index) {
+  const plot = world.plots[index];
+  if (!plot || plot.state !== 'ripe') return false;
+  const crop = CROP_TYPES[plot.crop];
+  world.score += crop.points;
+  world.coins += crop.coins;
+  world.harvested[plot.crop] += 1;
+  const c = bedCentre(index);
+  addPopup(world, c.x, c.y - 34, `+${crop.coins} coins`, '#f5b921');
+  addPopup(world, c.x, c.y - 12, `+${crop.points} pts`, '#bff0c2');
+  plot.state = 'empty';
+  plot.crop = -1;
+  plot.growth = 0;
+  plot.water = 0;
+  plot.ripeAge = 0;
+  plot.eat = 0;
+  world.events.push('harvest');
+  setMessage(world, `${crop.name} harvested: +${crop.points} points, +${crop.coins} coins.`);
+  return true;
+}
 
-  nearestPlot(x, y, maxDist = Infinity) {
-    let best = -1; let bestDist = maxDist;
-    for (const plot of this.plots) {
-      const c = plotCentre(plot.index);
-      const d = Math.hypot(c.x - x, c.y - y);
-      if (d < bestDist) { bestDist = d; best = plot.index; }
+export function clearBed(world, index) {
+  const plot = world.plots[index];
+  if (!plot || plot.state !== 'wilted') return false;
+  plot.state = 'empty';
+  plot.crop = -1;
+  plot.growth = 0;
+  plot.water = 0;
+  world.events.push('clear');
+  setMessage(world, 'Wilted bed cleared. Plant something fresh.');
+  return true;
+}
+
+// One press does the right job for the bed: plant, water, harvest or clear.
+export function interactBed(world, index) {
+  const plot = world.plots[index];
+  if (!plot) return false;
+  if (plot.state === 'empty') return plantSeed(world, index);
+  if (plot.state === 'growing') return waterBed(world, index);
+  if (plot.state === 'ripe') return harvestBed(world, index);
+  return clearBed(world, index);
+}
+
+export function buySeed(world) {
+  const crop = CROP_TYPES[world.selected];
+  if (world.coins < crop.seedCost) {
+    setMessage(world, `A ${crop.name} seed costs ${crop.seedCost} coins — harvest crops to earn more.`);
+    return false;
+  }
+  world.coins -= crop.seedCost;
+  world.seeds[world.selected] += 1;
+  world.events.push('buy');
+  setMessage(world, `Bought a ${crop.name} seed for ${crop.seedCost} coins.`);
+  return true;
+}
+
+// Send the keeper walking to a bed, tending it on arrival.
+export function walkToBed(world, index) {
+  const p = bedStandPoint(index);
+  world.keeper.tx = p.x;
+  world.keeper.ty = p.y;
+  world.keeper.pendingBed = index;
+  world.keeper.pendingPest = null;
+}
+
+export function walkToPoint(world, x, y) {
+  world.keeper.tx = Math.max(300, Math.min(1264, x));
+  world.keeper.ty = Math.max(118, Math.min(646, y));
+  world.keeper.pendingBed = -1;
+  world.keeper.pendingPest = null;
+}
+
+export function walkToPest(world, pest) {
+  world.keeper.tx = pest.x;
+  world.keeper.ty = pest.y;
+  world.keeper.pendingPest = pest;
+  world.keeper.pendingBed = -1;
+}
+
+// The bed SPACE should tend: the nearest one the keeper can reach.
+export function nearestBedInReach(world) {
+  let best = -1;
+  let bestDist = INTERACT_RADIUS;
+  for (let i = 0; i < BED_COUNT; i += 1) {
+    const c = bedCentre(i);
+    const d = Math.hypot(world.keeper.x - c.x, world.keeper.y - c.y);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return best;
+}
+
+export function loseLife(world, why) {
+  if (world.over) return;
+  world.lives = Math.max(0, world.lives - 1);
+  world.events.push('life');
+  if (world.lives <= 0) {
+    world.over = true;
+    world.events.push('over');
+    setMessage(world, 'The pests and the wilting won this season.');
+  } else if (why === 'wilt') {
+    setMessage(world, `A ripe crop wilted — a heart lost. ${world.lives} left.`);
+  } else {
+    setMessage(world, `A pest ate a ripe crop — a heart lost. ${world.lives} left.`);
+  }
+}
+
+export function shooPest(world, pest) {
+  if (!pest || pest.fleeing) return false;
+  pest.fleeing = true;
+  world.score += SHOO_POINTS;
+  world.coins += SHOO_COINS;
+  addPopup(world, pest.x, pest.y - 26, `+${SHOO_POINTS} Shooed!`, '#ffd7e8');
+  world.events.push('shoo');
+  setMessage(world, 'Pest shooed off! Walk into pests to chase them away.');
+  return true;
+}
+
+function cropBeds(world) {
+  const out = [];
+  for (let i = 0; i < BED_COUNT; i += 1) {
+    const s = world.plots[i].state;
+    if (s === 'growing' || s === 'ripe') out.push(i);
+  }
+  return out;
+}
+
+function pickPestTarget(world) {
+  const beds = cropBeds(world);
+  if (beds.length === 0) return -1;
+  const ripe = beds.filter((i) => world.plots[i].state === 'ripe');
+  const pool = ripe.length > 0 ? ripe : beds;
+  return pool[Math.floor(world.rng() * pool.length)];
+}
+
+export function spawnPest(world) {
+  const target = pickPestTarget(world);
+  if (target < 0) return null;
+  const fromLeft = world.rng() < 0.5;
+  const pest = {
+    x: fromLeft ? 296 : 1266,
+    y: 150 + world.rng() * 430,
+    target,
+    fleeing: false,
+    eating: false,
+    speed: 52 + world.day * 4 + world.rng() * 12,
+    kind: Math.floor(world.rng() * 3),
+    phase: world.rng() * Math.PI * 2,
+  };
+  world.pests.push(pest);
+  world.events.push('pest');
+  return pest;
+}
+
+function updatePests(world, dt) {
+  const k = world.keeper;
+  for (const pest of world.pests) {
+    pest.phase += dt * 14;
+    if (pest.fleeing) {
+      const edgeX = pest.x < 640 ? 280 : 1284;
+      const dx = edgeX - pest.x;
+      pest.x += Math.sign(dx) * 190 * dt;
+      pest.y += Math.sin(pest.phase * 0.4) * 22 * dt;
+      continue;
     }
-    return best;
-  }
-
-  plotAt(x, y) {
-    for (const plot of this.plots) {
-      const c = plotCentre(plot.index);
-      if (Math.abs(x - c.x) < 96 && Math.abs(y - c.y) < 82) return plot.index;
+    // Walking into a pest shoos it, mouse chase or keyboard alike.
+    if (Math.hypot(k.x - pest.x, k.y - pest.y) < 46) {
+      shooPest(world, pest);
+      continue;
     }
-    return -1;
-  }
-
-  selectCrop(i) {
-    if (i >= 0 && i < CROPS.length) { this.selected = i; this.emit('select'); }
-  }
-
-  buySeed(i = this.selected) {
-    const crop = CROPS[i];
-    if (this.coins < crop.seedCost) { this.say(`Not enough coins for ${crop.name} seeds (${crop.seedCost}). Harvest something first.`); this.emit('deny'); return false; }
-    this.coins -= crop.seedCost;
-    this.seeds[i] += 1;
-    this.say(`Bought 1 ${crop.name} seed for ${crop.seedCost} coins.`);
-    this.emit('buy', { crop: i });
-    return true;
-  }
-
-  plant(plot) {
-    const i = this.selected;
-    if (this.seeds[i] <= 0) {
-      if (!this.buySeed(i)) return false;
+    const plot = world.plots[pest.target];
+    if (!plot || (plot.state !== 'growing' && plot.state !== 'ripe')) {
+      pest.target = pickPestTarget(world);
+      pest.eating = false;
+      if (pest.target < 0) { pest.fleeing = true; continue; }
     }
-    this.seeds[i] -= 1;
-    plot.state = PLOT_GROWING; plot.crop = i; plot.growth = 0.02; plot.water = 0.35; plot.eatLeft = 0;
-    const c = plotCentre(plot.index);
-    this.burst(c.x, c.y + 18, '#8a5a2b', 8);
-    this.say(`Planted ${CROPS[i].name}. Water it to help it grow.`);
-    this.emit('plant', { crop: i });
-    return true;
-  }
-
-  water(plot) {
-    plot.water = 1;
-    this.keeper.watering = 0.7;
-    const c = plotCentre(plot.index);
-    for (let n = 0; n < 16; n += 1) {
-      this.particles.push({ x: c.x - 40 + this.rng() * 80, y: c.y - 46, vx: (this.rng() - 0.5) * 30, vy: 90 + this.rng() * 70, life: 0.55, max: 0.55, color: '#3aa0e8', size: 3.5, gravity: 60 });
-    }
-    this.say(`${CROPS[plot.crop].name} watered.`);
-    this.emit('water');
-    return true;
-  }
-
-  harvest(plot) {
-    const crop = CROPS[plot.crop];
-    this.score += crop.score;
-    this.coins += crop.coins;
-    this.harvested[plot.crop] += 1;
-    const c = plotCentre(plot.index);
-    this.floaters.push({ x: c.x, y: c.y - 40, text: `+${crop.score}`, color: '#1d7a2e', life: 1.2 });
-    this.floaters.push({ x: c.x, y: c.y - 16, text: `+${crop.coins} coins`, color: '#a86a00', life: 1.2 });
-    this.burst(c.x, c.y - 10, crop.accent, 14);
-    plot.state = PLOT_EMPTY; plot.crop = -1; plot.growth = 0; plot.water = 0; plot.ripeLeft = 0;
-    this.say(`Harvested ${crop.name}: +${crop.score} score, +${crop.coins} coins.`);
-    this.emit('harvest', { crop: crop.id });
-    return true;
-  }
-
-  clearWilted(plot) {
-    plot.state = PLOT_EMPTY; plot.crop = -1; plot.growth = 0; plot.water = 0;
-    this.say('Cleared the wilted bed. Plant again.');
-    this.emit('clear');
-    return true;
-  }
-
-  loseLife(reason) {
-    this.lives -= 1;
-    this.emit('life', { reason });
-    if (this.lives <= 0) {
-      this.over = true;
-      this.say('Game over.');
-      this.emit('over');
+    const c = bedCentre(pest.target);
+    const dx = c.x - pest.x;
+    const dy = (c.y + 6) - pest.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 26) {
+      pest.eating = false;
+      pest.x += (dx / dist) * pest.speed * dt;
+      pest.y += (dy / dist) * pest.speed * dt;
     } else {
-      this.say(`${reason} ${this.lives} ${this.lives === 1 ? 'life' : 'lives'} left.`, 4.5);
+      pest.eating = true;
+      const target = world.plots[pest.target];
+      if (target.state === 'growing') {
+        target.growth -= 0.085 * dt;
+        if (target.growth <= 0.02) {
+          target.state = 'empty';
+          target.crop = -1;
+          target.growth = 0;
+          setMessage(world, 'A pest ate a young crop. Chase pests off sooner!');
+          pest.target = pickPestTarget(world);
+        }
+      } else if (target.state === 'ripe') {
+        target.eat += dt;
+        if (target.eat >= 5) {
+          target.state = 'empty';
+          target.crop = -1;
+          target.growth = 0;
+          target.eat = 0;
+          loseLife(world, 'pest');
+          pest.target = pickPestTarget(world);
+        }
+      }
     }
   }
-
-  shooPest(pest) {
-    if (pest.fleeing) return;
-    pest.fleeing = true;
-    pest.target = -1;
-    this.score += 5;
-    this.floaters.push({ x: pest.x, y: pest.y - 26, text: 'Shoo! +5', color: '#7a3ea8', life: 1 });
-    this.burst(pest.x, pest.y, '#c9a6ff', 8);
-    this.say('Pest chased off. +5 score.');
-    this.emit('shoo');
-  }
-
-  // The one action button: shoo a pest in reach, else work the nearest bed.
-  interact() {
-    if (this.over) return;
-    const k = this.keeper;
-    for (const pest of this.pests) {
-      if (!pest.fleeing && Math.hypot(pest.x - k.x, pest.y - k.y) < SHOO_RANGE + 30) { this.shooPest(pest); return; }
-    }
-    const index = this.nearestPlot(k.x, k.y, INTERACT_RANGE + 60);
-    if (index < 0) { this.say('Walk closer to a bed, then press SPACE.'); return; }
-    this.workPlot(this.plots[index]);
-  }
-
-  workPlot(plot) {
-    if (plot.state === PLOT_EMPTY) this.plant(plot);
-    else if (plot.state === PLOT_RIPE) this.harvest(plot);
-    else if (plot.state === PLOT_WILTED) this.clearWilted(plot);
-    else if (plot.water < 0.55) this.water(plot);
-    else this.say(`${CROPS[plot.crop].name} is growing well. It needs water again soon.`);
-  }
-
-  walkToPlot(index) {
-    const c = plotCentre(index);
-    this.keeper.walkTo = { x: c.x, y: c.y + 58 };
-    this.keeper.pendingPlot = index;
-    this.keeper.pendingPest = null;
-  }
-
-  walkToPest(pest) {
-    this.keeper.pendingPest = pest;
-    this.keeper.pendingPlot = -1;
-  }
-
-  spawnPest() {
-    const candidates = this.plots.filter((p) => p.state === PLOT_RIPE || p.state === PLOT_GROWING);
-    if (candidates.length === 0) return;
-    const ripe = candidates.filter((p) => p.state === PLOT_RIPE);
-    const pool = ripe.length > 0 && this.rng() < 0.75 ? ripe : candidates;
-    const target = pool[Math.floor(this.rng() * pool.length)];
-    const edge = Math.floor(this.rng() * 3);
-    const start = edge === 0 ? { x: 290, y: 140 + this.rng() * 480 }
-      : edge === 1 ? { x: VIEW.width - 14, y: 140 + this.rng() * 480 }
-        : { x: 320 + this.rng() * 920, y: VIEW.height - 12 };
-    this.pests.push({ x: start.x, y: start.y, target: target.index, fleeing: false, eat: 0, wobble: this.rng() * 6.28, kind: Math.floor(this.rng() * 3) });
-    this.emit('pest');
-  }
-
-  burst(x, y, color, n) {
-    for (let i = 0; i < n; i += 1) {
-      const a = this.rng() * 6.28; const s = 30 + this.rng() * 90;
-      this.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 40, life: 0.6, max: 0.6, color, size: 3 + this.rng() * 3, gravity: 160 });
+  world.pests = world.pests.filter((p) => !(p.fleeing && (p.x < 284 || p.x > 1280)));
+  if (k.pendingPest) {
+    if (!world.pests.includes(k.pendingPest) || k.pendingPest.fleeing) {
+      k.pendingPest = null;
+      k.tx = null;
+    } else {
+      k.tx = k.pendingPest.x;
+      k.ty = k.pendingPest.y;
     }
   }
+}
 
-  step(dt, move) {
-    if (this.over) return;
-    this.time += dt;
-    this.dayTime += dt;
-    if (this.messageTime > 0) this.messageTime -= dt;
-    const season = seasonOf(this.day);
-    const tuning = dayTuning(this.day);
-
-    if (this.dayTime >= DAY_SECONDS) {
-      this.dayTime = 0;
-      this.day += 1;
-      this.score += tuning.dayBonus;
-      const s = seasonOf(this.day);
-      this.say(`Day ${this.day} — ${s.name}. +${tuning.dayBonus} for surviving the day. Pests get bolder.`, 5);
-      this.emit('day', { day: this.day });
-    }
-
-    // Keeper movement: keys win over a click-to-walk destination.
-    const k = this.keeper;
-    if (k.shooCooldown > 0) k.shooCooldown -= dt;
-    if (k.watering > 0) k.watering -= dt;
-    let vx = move.x; let vy = move.y;
-    if (vx === 0 && vy === 0 && k.pendingPest && !k.pendingPest.fleeing) {
-      const dx = k.pendingPest.x - k.x; const dy = k.pendingPest.y - k.y;
-      const d = Math.hypot(dx, dy);
-      if (d < SHOO_RANGE) { this.shooPest(k.pendingPest); k.pendingPest = null; }
-      else { vx = dx / d; vy = dy / d; }
-    } else if (vx === 0 && vy === 0 && k.walkTo) {
-      const dx = k.walkTo.x - k.x; const dy = k.walkTo.y - k.y;
-      const d = Math.hypot(dx, dy);
-      if (d < 8) {
-        k.walkTo = null;
-        if (k.pendingPlot >= 0) { this.workPlot(this.plots[k.pendingPlot]); k.pendingPlot = -1; }
-      } else { vx = dx / d; vy = dy / d; }
-    }
-    const len = Math.hypot(vx, vy) || 1;
-    if (vx !== 0 || vy !== 0) {
-      k.x += (vx / len) * KEEPER_SPEED * dt;
-      k.y += (vy / len) * KEEPER_SPEED * dt;
-      if (vx !== 0) k.face = vx > 0 ? 1 : -1;
+function updateKeeper(world, dt, moveX, moveY) {
+  const k = world.keeper;
+  k.watering = Math.max(0, k.watering - dt);
+  if (moveX !== 0 || moveY !== 0) {
+    const len = Math.hypot(moveX, moveY) || 1;
+    k.x += (moveX / len) * KEEPER_SPEED * dt;
+    k.y += (moveY / len) * KEEPER_SPEED * dt;
+    k.tx = null;
+    k.ty = null;
+    k.pendingBed = -1;
+    k.pendingPest = null;
+    k.moving = true;
+    if (moveX !== 0) k.face = Math.sign(moveX);
+    k.walkPhase += dt * 11;
+  } else if (k.tx !== null) {
+    const dx = k.tx - k.x;
+    const dy = k.ty - k.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 7) {
+      k.x = k.tx;
+      k.y = k.ty;
+      k.moving = false;
+      const bed = k.pendingBed;
+      k.tx = null;
+      k.ty = null;
+      k.pendingBed = -1;
+      if (bed >= 0) interactBed(world, bed);
+    } else {
+      k.x += (dx / dist) * KEEPER_SPEED * dt;
+      k.y += (dy / dist) * KEEPER_SPEED * dt;
       k.moving = true;
-    } else k.moving = false;
-    k.x = Math.max(300, Math.min(VIEW.width - 24, k.x));
-    k.y = Math.max(120, Math.min(VIEW.height - 26, k.y));
-
-    // Walking into a pest shoos it too, with a short cooldown.
-    if (k.shooCooldown <= 0) {
-      for (const pest of this.pests) {
-        if (!pest.fleeing && Math.hypot(pest.x - k.x, pest.y - k.y) < 46) {
-          this.shooPest(pest); k.shooCooldown = 0.5; break;
-        }
-      }
+      if (Math.abs(dx) > 4) k.face = Math.sign(dx);
+      k.walkPhase += dt * 11;
     }
-
-    // Crops: dry soil slows growth; a ripe crop wilts if left too long.
-    for (const plot of this.plots) {
-      if (plot.state === PLOT_GROWING) {
-        const crop = CROPS[plot.crop];
-        plot.water = Math.max(0, plot.water - dt / crop.drySeconds);
-        const rate = (plot.water > 0.22 ? 1.25 : 0.5) * season.growth;
-        plot.growth += (dt / crop.growSeconds) * rate;
-        if (plot.growth >= 1) {
-          plot.state = PLOT_RIPE; plot.ripeLeft = crop.ripeSeconds;
-          const c = plotCentre(plot.index);
-          this.floaters.push({ x: c.x, y: c.y - 52, text: `${crop.name} ripe!`, color: '#1d7a2e', life: 1.4 });
-          this.emit('ripe', { crop: crop.id });
-        }
-      } else if (plot.state === PLOT_RIPE) {
-        plot.ripeLeft -= dt;
-        if (plot.ripeLeft <= 0) {
-          plot.state = PLOT_WILTED;
-          this.loseLife(`A ${CROPS[plot.crop].name} wilted unharvested.`);
-          if (this.over) return;
-        }
-      }
-    }
-
-    // Pests: walk to a bed, then eat. Eating a ripe crop costs a life.
-    this.spawnTimer -= dt;
-    if (this.spawnTimer <= 0) {
-      this.spawnTimer = tuning.spawnEvery * (0.7 + this.rng() * 0.6);
-      if (this.pests.filter((p) => !p.fleeing).length < tuning.maxPests) this.spawnPest();
-    }
-    const pestSpeed = tuning.pestSpeed * season.pestSpeed;
-    for (const pest of this.pests) {
-      pest.wobble += dt * 9;
-      if (pest.fleeing) {
-        pest.x += (pest.x < VIEW.width / 2 ? -1 : 1) * pestSpeed * 2.4 * dt;
-        pest.y += pestSpeed * 1.4 * dt;
-        continue;
-      }
-      const plot = this.plots[pest.target];
-      if (!plot || plot.state === PLOT_EMPTY || plot.state === PLOT_WILTED) { pest.fleeing = true; continue; }
-      const c = plotCentre(pest.target);
-      const dx = c.x - pest.x; const dy = c.y + 10 - pest.y;
-      const d = Math.hypot(dx, dy);
-      if (d > 26) {
-        pest.x += (dx / d) * pestSpeed * dt;
-        pest.y += (dy / d) * pestSpeed * dt;
-        pest.eat = 0;
-      } else {
-        pest.eat += dt;
-        plot.eatLeft = pest.eat / PEST_EAT_SECONDS;
-        if (pest.eat >= PEST_EAT_SECONDS) {
-          const wasRipe = plot.state === PLOT_RIPE;
-          const name = CROPS[plot.crop].name;
-          plot.state = PLOT_EMPTY; plot.crop = -1; plot.growth = 0; plot.water = 0; plot.eatLeft = 0;
-          pest.fleeing = true;
-          this.burst(c.x, c.y, '#6b4a2b', 12);
-          if (wasRipe) { this.loseLife(`A pest ate a ripe ${name}.`); if (this.over) return; }
-          else { this.say(`A pest ate a young ${name}. Chase pests off sooner.`); this.emit('eaten'); }
-        }
-      }
-    }
-    this.pests = this.pests.filter((p) => p.x > -60 && p.x < VIEW.width + 60 && p.y < VIEW.height + 60);
-
-    for (const p of this.particles) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.gravity * dt; }
-    this.particles = this.particles.filter((p) => p.life > 0);
-    for (const f of this.floaters) { f.life -= dt; f.y -= 26 * dt; }
-    this.floaters = this.floaters.filter((f) => f.life > 0);
+  } else {
+    k.moving = false;
   }
+  k.x = Math.max(302, Math.min(1262, k.x));
+  k.y = Math.max(126, Math.min(644, k.y));
+}
+
+function seasonDrying(day) {
+  const season = seasonOfDay(day);
+  if (season === 'Summer') return 1.35;
+  if (season === 'Winter') return 0.75;
+  return 1;
+}
+
+function updatePlots(world, dt) {
+  const drying = seasonDrying(world.day);
+  for (let i = 0; i < BED_COUNT; i += 1) {
+    const plot = world.plots[i];
+    if (plot.state === 'growing') {
+      plot.water = Math.max(0, plot.water - 0.025 * drying * dt);
+      const crop = CROP_TYPES[plot.crop];
+      plot.growth += (dt / crop.growSeconds) * (0.25 + 1.55 * plot.water);
+      if (plot.growth >= 1) {
+        plot.growth = 1;
+        plot.state = 'ripe';
+        plot.ripeAge = 0;
+        const c = bedCentre(i);
+        addPopup(world, c.x, c.y - 30, 'Ripe!', '#ffe27a');
+        world.events.push('ripe');
+        setMessage(world, `${crop.name} is ripe — harvest it before it wilts!`);
+      }
+    } else if (plot.state === 'ripe') {
+      plot.ripeAge += dt;
+      if (plot.ripeAge >= CROP_TYPES[plot.crop].ripeSeconds) {
+        plot.state = 'wilted';
+        plot.eat = 0;
+        world.events.push('wilt');
+        loseLife(world, 'wilt');
+      }
+    }
+  }
+}
+
+function advanceDay(world) {
+  world.day += 1;
+  world.dayTime = 0;
+  world.score += DAY_BONUS;
+  world.pestTimer = Math.min(world.pestTimer, 1.2);
+  world.events.push('day');
+  setMessage(world, `Day ${world.day} — ${seasonOfDay(world.day)}. Pests come faster now.`);
+}
+
+// Advance the whole garden by dt seconds of game time.
+export function updateWorld(world, dt, moveX = 0, moveY = 0) {
+  if (world.over) return;
+  world.time += dt;
+  world.dayTime += dt;
+  if (world.dayTime >= DAY_SECONDS) advanceDay(world);
+  updateKeeper(world, dt, moveX, moveY);
+  updatePlots(world, dt);
+  updatePests(world, dt);
+  const maxPests = Math.min(6, 2 + world.day);
+  world.pestTimer -= dt;
+  if (world.pestTimer <= 0) {
+    if (world.pests.filter((p) => !p.fleeing).length < maxPests) spawnPest(world);
+    world.pestTimer = Math.max(3.5, 13 - world.day * 0.9);
+  }
+  for (const popup of world.popups) {
+    popup.life -= dt;
+    popup.y -= 26 * dt;
+  }
+  world.popups = world.popups.filter((p) => p.life > 0);
+  for (const drop of world.droplets) {
+    drop.vy += 420 * dt;
+    drop.x += drop.vx * dt;
+    drop.y += drop.vy * dt;
+    drop.life -= dt;
+  }
+  world.droplets = world.droplets.filter((d) => d.life > 0);
 }

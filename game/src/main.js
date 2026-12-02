@@ -1,120 +1,84 @@
-// Bloomkeeper entry point: wires input, world, rendering and sound into a
-// fixed-step loop. ?shot=title|play|intense|over stages a screenshot scene;
-// ?test=1 speeds time up for automated play-testing.
+// Bloomkeeper v2 — boot, game loop and the play-test surface.
+// One clear job: run the world, paint it, and route sound events.
 
-import { Sfx } from './audio.js';
-import { STEP, VIEW } from './config.js';
-import { Input, inventoryHit } from './input.js';
-import { SCREEN_OVER, SCREEN_PAUSE, SCREEN_PLAY, SCREEN_TITLE, drawOver, drawPause, drawTitle, drawWorld } from './render.js';
-import { stageShot } from './shots.js';
-import { World } from './world.js';
+import { createWorld, updateWorld } from './world.js';
+import { drawGame } from './render.js';
+import { createInput } from './input.js';
+import { createSoundBank } from './audio.js';
+import { stageShotScene } from './shots.js';
+
+const params = new URLSearchParams(window.location.search);
+const seedParam = Number.parseInt(params.get('seed') ?? '7', 10);
+const baseSeed = Number.isFinite(seedParam) ? seedParam : 7;
+const testMode = params.get('test') === '1';
+const shotName = params.get('shot');
+const TIME_SCALE = testMode ? 3 : 1;
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-canvas.width = VIEW.width;
-canvas.height = VIEW.height;
 
-const params = new URLSearchParams(location.search);
-const seed = Number(params.get('seed') || 7);
-const world = new World(Number.isFinite(seed) ? seed : 7);
-const sfx = new Sfx();
-let screen = SCREEN_TITLE;
-let timeScale = params.get('test') === '1' ? 8 : 1;
+const game = {
+  world: createWorld(baseSeed),
+  screen: 'title',
+  paused: false,
+  sound: createSoundBank(),
+  startRun() {
+    game.world = createWorld(testMode ? baseSeed : (Date.now() % 100000) + 1);
+    game.screen = 'play';
+    game.paused = false;
+    game.sound.play('click');
+  },
+  restartRun() {
+    game.startRun();
+  },
+  togglePause() {
+    if (game.screen === 'play') game.paused = !game.paused;
+  },
+};
 
-const shot = params.get('shot');
-if (shot) screen = stageShot(shot, world);
+const input = createInput(canvas, game);
 
-function startRun() {
-  world.reset();
-  screen = SCREEN_PLAY;
+let animTime = 0;
+let shotMode = false;
+if (shotName) {
+  game.screen = stageShotScene(game.world, shotName);
+  shotMode = true;
+  animTime = 2.6;
 }
 
-function onKey(key) {
-  sfx.wake();
-  if (screen === SCREEN_TITLE) {
-    if (key === ' ' || key === 'enter') startRun();
-    return;
-  }
-  if (screen === SCREEN_OVER) {
-    if (key === 'r' || key === ' ' || key === 'enter') startRun();
-    return;
-  }
-  if (key === 'p') { screen = screen === SCREEN_PAUSE ? SCREEN_PLAY : SCREEN_PAUSE; return; }
-  if (screen === SCREEN_PAUSE) return;
-  if (key === 'r') { startRun(); return; }
-  if (key === ' ' || key === 'e') world.interact();
-  if (key === '1') world.selectCrop(0);
-  if (key === '2') world.selectCrop(1);
-  if (key === '3') world.selectCrop(2);
-  if (key === 'b') world.buySeed();
+function drainSoundEvents() {
+  for (const eventName of game.world.events) game.sound.play(eventName);
+  game.world.events.length = 0;
 }
 
-function onClick(x, y) {
-  sfx.wake();
-  if (screen === SCREEN_TITLE) { startRun(); return; }
-  if (screen === SCREEN_OVER) { startRun(); return; }
-  if (screen === SCREEN_PAUSE) { screen = SCREEN_PLAY; return; }
-  const hit = inventoryHit(x, y);
-  if (hit) {
-    if (hit.kind === 'buy') { world.selectCrop(hit.crop); world.buySeed(hit.crop); }
-    else world.selectCrop(hit.crop);
-    return;
-  }
-  for (const pest of world.pests) {
-    if (!pest.fleeing && Math.hypot(pest.x - x, pest.y - y) < 44) { world.walkToPest(pest); return; }
-  }
-  const index = world.plotAt(x, y);
-  if (index >= 0) world.walkToPlot(index);
-}
-
-const input = new Input(canvas, { onKey, onClick });
-
-let last = performance.now();
-let acc = 0;
-let clock = 0;
-let frames = 0;
-
+let lastNow = performance.now();
 function frame(now) {
-  requestAnimationFrame(frame);
-  const dt = Math.min(0.1, (now - last) / 1000);
-  last = now;
-  clock += dt;
-  if (screen === SCREEN_PLAY) {
-    acc += dt * timeScale;
-    let guard = 0;
-    while (acc >= STEP && guard < 600) {
-      world.step(STEP, input.moveVector());
-      acc -= STEP; guard += 1;
-      if (world.over) { screen = SCREEN_OVER; break; }
+  const dt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000));
+  lastNow = now;
+  if (!shotMode) {
+    animTime += dt;
+    if (game.screen === 'play' && !game.paused) {
+      const move = input.moveVector();
+      updateWorld(game.world, dt * TIME_SCALE, move.x, move.y);
+      drainSoundEvents();
+      if (game.world.over) game.screen = 'over';
     }
-    for (const event of world.events.splice(0)) sfx.play(event);
   }
-  if (screen === SCREEN_TITLE) drawTitle(ctx, world, clock);
-  else if (screen === SCREEN_OVER) drawOver(ctx, world, clock);
-  else if (screen === SCREEN_PAUSE) drawPause(ctx, world, clock);
-  else drawWorld(ctx, world, clock);
-  frames += 1;
-  if (shot && frames >= 4) window.__shotReady = true;
-  const status = document.getElementById('status');
-  if (status && frames % 30 === 0) {
-    status.textContent = screen === SCREEN_PLAY
-      ? `Bloomkeeper: score ${world.score}, ${world.lives} lives, day ${world.day}. ${world.message}`
-      : `Bloomkeeper: ${screen}. Score ${world.score}.`;
-  }
+  drawGame(ctx, game.world, { screen: game.screen, paused: game.paused, animTime });
+  if (shotMode) window.__shotReady = true;
+  window.requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+window.requestAnimationFrame(frame);
 
-// Hooks for automated play-testing: read the state, drive real inputs.
+// Read-only surface the headless play-test drives and inspects.
 window.__game = {
-  world,
-  get screen() { return screen; },
-  get score() { return world.score; },
-  get lives() { return world.lives; },
-  get coins() { return world.coins; },
-  get day() { return world.day; },
-  plots: () => world.plots.map((p) => ({ state: p.state, crop: p.crop, growth: +p.growth.toFixed(2), water: +p.water.toFixed(2) })),
-  pests: () => world.pests.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y), fleeing: p.fleeing, target: p.target })),
-  keeper: () => ({ x: Math.round(world.keeper.x), y: Math.round(world.keeper.y) }),
-  harvested: () => [...world.harvested],
-  setTimeScale: (n) => { timeScale = n; },
+  get screen() { return game.screen; },
+  get score() { return game.world.score; },
+  get coins() { return game.world.coins; },
+  get lives() { return game.world.lives; },
+  get world() { return game.world; },
+  plots() { return game.world.plots; },
+  pests() { return game.world.pests; },
+  keeper() { return game.world.keeper; },
+  harvested() { return game.world.harvested; },
 };

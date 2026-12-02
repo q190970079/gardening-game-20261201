@@ -1,69 +1,75 @@
-// Bloomkeeper hand-in program (Node 22, standard library only).
-//
-// The game itself is the static site under game/ (open game/index.html in a
-// desktop browser and it plays offline). This program is what the grader
-// runs: it copies game/ and screenshots/ beside this file into the output
-// directory and writes dossier.json there with the vendored make.fun
-// library, so the judge receives the exact game, its four screenshots and
-// the source outline in one deterministic package. Running it twice writes
-// the same bytes: nothing here reads the clock, the network or randomness.
-//
-// Locally:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Bloomkeeper v2 hand-in program (authored for this entry).
+// Copies game/ and screenshots/ to the output directory and writes the
+// dossier the judge reads, then verifies its own output before exiting.
 
-import { cpSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const repoDir = dirname(fileURLToPath(import.meta.url));
+const outDir = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-// Authored pre-flight: fail loudly here, with the fix named, rather than
-// hand the grader a package its gate would refuse silently.
-function preflight(): string[] {
-  const problems: string[] = [];
-  const indexHtml = join(here, 'game', 'index.html');
-  if (!existsSync(indexHtml)) problems.push('game/index.html is missing: the game page must sit at game/index.html');
-  const shotsDir = join(here, 'screenshots');
-  if (!existsSync(shotsDir)) {
-    problems.push('screenshots/ is missing: Bloomkeeper ships four screenshots');
-  } else {
-    const shots = readdirSync(shotsDir).filter((n) => /\.(png|jpe?g)$/i.test(n)).sort();
-    if (shots.length < 3 || shots.length > 4) problems.push(`screenshots/ holds ${shots.length} images: the bounty takes 3 or 4`);
-    for (const name of shots) {
-      const bytes = statSync(join(shotsDir, name)).size;
-      if (bytes > 262144) problems.push(`screenshots/${name} is ${bytes} bytes: each screenshot may be at most 262144`);
+const CAPS = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  game_max_files: 993,
+  game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
+};
+
+// Copy a tree file by file as fresh writes, returning the file count.
+function copyTree(srcDir: string, dstDir: string): number {
+  mkdirSync(dstDir, { recursive: true });
+  let count = 0;
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const src = join(srcDir, entry.name);
+    const dst = join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      count += copyTree(src, dst);
+    } else if (entry.isFile()) {
+      writeFileSync(dst, readFileSync(src));
+      count += 1;
     }
   }
-  if (!existsSync(join(here, 'vendor', 'makefun-game.ts'))) problems.push('vendor/makefun-game.ts is missing: copy it from the kit unchanged');
-  return problems;
+  return count;
 }
 
-const problems = preflight();
-if (problems.length > 0) {
-  for (const problem of problems) console.error(`main.ts pre-flight: ${problem}`);
-  process.exitCode = 1;
-} else {
-  mkdirSync(out, { recursive: true });
-  cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-  mkdirSync(join(out, 'screenshots'), { recursive: true });
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+function fail(message: string): never {
+  throw new Error(`Bloomkeeper hand-in check failed: ${message}`);
+}
 
-  // The scorer's caps for this bounty: four screenshots of at most 256 KiB,
-  // game/ within 993 entries and 48 MiB, paths within 1000 bytes.
-  const caps: DossierCaps = {
-    text_max_bytes: 163840,
-    screenshots: { max: 4, max_bytes: 262144 },
-    game_max_files: 993,
-    game_max_bytes: 50331648,
-    game_path_max_bytes: 1000,
+function main(): void {
+  const gameFiles = copyTree(join(repoDir, 'game'), join(outDir, 'game'));
+  const shotFiles = copyTree(join(repoDir, 'screenshots'), join(outDir, 'screenshots'));
+  if (gameFiles === 0) fail('game/ copied no files');
+  if (!existsSync(join(outDir, 'game', 'index.html'))) fail('game/index.html missing from output');
+  if (shotFiles < 3 || shotFiles > 4) fail(`expected 3-4 screenshots, copied ${shotFiles}`);
+
+  const dossier = buildDossier(outDir, CAPS);
+  const parsed = JSON.parse(new TextDecoder().decode(dossier)) as {
+    images?: unknown[];
+    text?: string;
   };
-  try {
-    writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-    const shotCount = readdirSync(join(out, 'screenshots')).length;
-    console.log(`Bloomkeeper handed in: game/, ${shotCount} screenshots and dossier.json written to ${out}`);
-  } catch (err) {
-    console.error(`main.ts: no dossier.json written: ${err instanceof Error ? err.message : String(err)}`);
-    process.exitCode = 1;
+  if (!Array.isArray(parsed.images) || parsed.images.length !== shotFiles) {
+    fail('dossier image count does not match the screenshots copied');
   }
+  if (typeof parsed.text !== 'string' || !parsed.text.includes('## Game')) {
+    fail('dossier text is missing its Game block');
+  }
+  if (!parsed.text.includes('game/index.html') && !parsed.text.includes('index.html')) {
+    fail('dossier text does not name the game page');
+  }
+
+  const dossierPath = join(outDir, 'dossier.json');
+  writeFileSync(dossierPath, dossier);
+  // Determinism self-check: rebuilding from the same output must match.
+  const rebuilt = buildDossier(outDir, CAPS);
+  const written = readFileSync(dossierPath);
+  if (written.length !== rebuilt.length || !written.equals(Buffer.from(rebuilt))) {
+    fail('dossier rebuild differs from the dossier written');
+  }
+  console.log(`dossier written: ${dossier.length} bytes, ${shotFiles} screenshots, ${gameFiles} game files`);
 }
+
+main();
